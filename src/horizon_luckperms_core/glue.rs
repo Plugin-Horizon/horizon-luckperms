@@ -32,7 +32,7 @@ fn watch() -> &'static Mutex<Option<Watch>> {
 }
 
 fn log(s: &str) {
-    eprintln!("[LuckPerms] {s}");
+    log::info!("[LuckPerms] {s}");
 }
 
 fn modified(p: &Path) -> Option<SystemTime> {

@@ -47,7 +47,7 @@ fn b64() -> base64::engine::GeneralPurpose {
 }
 
 fn log(line: &str) {
-    eprintln!("[LuckPerms] {line}");
+    log::info!("[LuckPerms] {line}");
 }
 
 // ---- keys ------------------------------------------------------------------------------------

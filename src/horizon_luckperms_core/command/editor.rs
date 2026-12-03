@@ -404,7 +404,7 @@ pub(super) fn http_failure(c: &mut Ctx<'_>, e: HttpError) {
             lang::T_COMMAND_MISC_ERROR_MESSAGE_KEY
         )),
         HttpError::Other(why) => {
-            eprintln!("[LuckPerms] Error talking to bytebin: {why}");
+            log::warn!("[LuckPerms] Error talking to bytebin: {why}");
             c.msg(format!("\u{a7}c{}. {}.", lang::T_COMMAND_EDITOR_UNABLE_TO_COMMUNICATE, lang::T_COMMAND_MISC_CHECK_CONSOLE_FOR_ERRORS));
         }
     }
