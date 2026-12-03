@@ -128,7 +128,7 @@ pub fn get() -> Option<Arc<Runtime>> {
 }
 
 fn log(line: &str) {
-    eprintln!("[LuckPerms] {line}");
+    log::info!("[LuckPerms] {line}");
 }
 
 /// The Bukkit calculator classes `disabled-context-calculators` names: the player contexts (world,

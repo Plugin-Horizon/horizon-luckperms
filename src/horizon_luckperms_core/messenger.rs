@@ -75,7 +75,7 @@ fn scrub(mut text: String, secrets: &[&str]) -> String {
 }
 
 fn log(line: &str) {
-    eprintln!("[LuckPerms] {line}");
+    log::info!("[LuckPerms] {line}");
 }
 
 // ---- Java's DataOutput.writeUTF / readUTF (the NATS payload) --------------------------------

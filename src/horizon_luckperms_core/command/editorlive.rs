@@ -60,7 +60,7 @@ pub(crate) fn socket_frame(rt: &Runtime, st: &mut dyn Storage, owner: u128, gene
         socket.state.handle(&mut env, text)
     };
     if let Err(e) = result {
-        eprintln!("[LuckPerms] Exception occurred handling message from socket: {e}");
+        log::warn!("[LuckPerms] Exception occurred handling message from socket: {e}");
     }
     let out = std::mem::take(&mut c.out);
     sock::put_back(owner, socket);
@@ -101,7 +101,7 @@ impl Env for SocketEnv<'_, '_> {
     fn trust(&mut self, hash: &str) {
         if self.c.sender.console {
             if let Err(e) = sock::console_trust(&Self::keystore(), hash) {
-                eprintln!("[LuckPerms] could not save the trusted editor key: {e}");
+                log::warn!("[LuckPerms] could not save the trusted editor key: {e}");
             }
             return;
         }

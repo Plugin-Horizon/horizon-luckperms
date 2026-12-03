@@ -64,7 +64,7 @@ impl Storage for SplitStorage {
         let mut failed = Vec::new();
         for (method, s) in &self.backings {
             if let Err(e) = lock(s).init() {
-                eprintln!("[LuckPerms] the {method} storage failed to start: {e}");
+                log::warn!("[LuckPerms] the {method} storage failed to start: {e}");
                 failed.push(method.clone());
             }
         }

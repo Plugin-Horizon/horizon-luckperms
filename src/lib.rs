@@ -75,7 +75,7 @@ fn settle_logins(host: &mut dyn ServerHost) {
     });
     for (uuid, name, failure) in kick {
         // The reason shown to the player stays generic: the error text can name the database.
-        eprintln!("[LuckPerms] data of {name} not loaded, player kicked: {failure}");
+        log::warn!("[LuckPerms] data of {name} not loaded, player kicked: {failure}");
         if let Some(p) = host.player(uuid) {
             let _ = p.disconnect(host, Text::literal("LuckPerms could not load your data, please try again."));
         }
@@ -383,7 +383,7 @@ impl Hooks for Mod {
                 }
                 Recipient::Console => {
                     for l in lp_text::plain(&o.line).lines() {
-                        eprintln!("[LuckPerms] {l}");
+                        log::info!("[LuckPerms] {l}");
                     }
                 }
             }
@@ -413,7 +413,7 @@ impl Hooks for Mod {
         // Queued console commands (not used by the core today, kept as in the port).
         for line in out.console_commands {
             if !host.commands().run_command(&line) {
-                eprintln!("[LuckPerms] could not run: {line}");
+                log::warn!("[LuckPerms] could not run: {line}");
             }
         }
     }
@@ -435,7 +435,7 @@ impl Hooks for Mod {
                 Ok(Err(reason)) => reason,
                 Err(_) => format!("no answer within {wait} ms"),
             };
-            eprintln!("[LuckPerms] login of {} refused, data not loaded: {refusal}", event.name);
+            log::warn!("[LuckPerms] login of {} refused, data not loaded: {refusal}", event.name);
             *event.reason = Some(Text::literal(crate::horizon_luckperms_core::runtime::PRE_LOGIN_REFUSAL));
             return Flow::Cancel;
         }

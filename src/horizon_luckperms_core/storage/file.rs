@@ -256,7 +256,7 @@ impl FileStorage {
             Ok(Some(t)) => read_nodes(&t),
             Ok(None) => Vec::new(),
             Err(e) => {
-                eprintln!("[LuckPerms] could not read {name} while searching: {e}");
+                log::warn!("[LuckPerms] could not read {name} while searching: {e}");
                 Vec::new()
             }
         }

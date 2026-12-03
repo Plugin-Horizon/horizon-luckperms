@@ -204,14 +204,23 @@ pub(crate) fn export(c: &mut Ctx<'_>, mut a: Args) {
             c.raw(format!("\u{a7}a/{} import {code} --upload", super::label()));
         }
         Some(p) => {
-            if let Err(e) = std::fs::write(&p, pack(text.as_bytes())) {
-                eprintln!("[LuckPerms] export: writing {} failed: {e}", p.display());
+            if let Err(e) = write_export(&p, &pack(text.as_bytes())) {
+                log::warn!("[LuckPerms] export: writing {} failed: {e}", p.display());
                 return c.bad(lang::T_COMMAND_EXPORT_FILE_UNEXPECTED_ERROR_WRITING, &[]);
             }
             let shown = std::env::current_dir().map(|d| d.join(&p)).unwrap_or(p);
             c.ok(lang::T_COMMAND_EXPORT_FILE_SUCCESS, &[format!("\u{a7}b{}", shown.display())]);
         }
     }
+}
+
+/// Writes an export file, creating its folder first: a server without `config/luckperms/` yet failed the export
+/// with "unexpected error whilst writing" (the original plugin's data folder always exists).
+pub(crate) fn write_export(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(path, bytes)
 }
 
 /// What an import file holds, read the way `Importer` reads it.
@@ -471,6 +480,17 @@ mod tests {
         assert!(child_of_data("sub/x").is_none());
         assert!(child_of_data("..").is_none());
         assert!(child_of_data("").is_none());
+    }
+
+    #[test]
+    fn an_export_creates_the_data_folder_when_it_is_missing() {
+        // A server without config/luckperms/ yet: `/lp export` failed with "unexpected error whilst writing".
+        let base = std::env::temp_dir().join(format!("lp-export-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let file = base.join("config").join("luckperms").join("backup.json.gz");
+        write_export(&file, b"data").expect("written although the folder did not exist");
+        assert_eq!(std::fs::read(&file).unwrap(), b"data");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

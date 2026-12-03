@@ -148,7 +148,7 @@ pub(crate) fn translations(c: &mut Ctx<'_>, a: Args) {
         Ok(l) => l,
         Err(why) => {
             c.msg(tr(lang::T_COMMAND_TRANSLATIONS_SEARCHING_ERROR, 'c', &[]));
-            eprintln!("[LuckPerms] Unable to obtain a list of available translations: {why}");
+            log::warn!("[LuckPerms] Unable to obtain a list of available translations: {why}");
             return;
         }
     };

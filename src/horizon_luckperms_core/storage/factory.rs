@@ -10,7 +10,7 @@ use super::{MemoryStorage, Result, Storage};
 use crate::horizon_luckperms_core::config::Config;
 
 fn log(line: &str) {
-    eprintln!("[LuckPerms] {line}");
+    log::info!("[LuckPerms] {line}");
 }
 
 /// The storage the config selects, not yet initialised (`Storage::init` is called by the runtime).

@@ -190,7 +190,7 @@ impl Storage for RestStorage {
     fn init(&mut self) -> Result<()> {
         match self.get_json("health", &[])? {
             Some(h) if h.get("health").and_then(Value::as_bool) == Some(true) => {}
-            _ => eprintln!("[LuckPerms] REST storage endpoint is unhealthy"),
+            _ => log::warn!("[LuckPerms] REST storage endpoint is unhealthy"),
         }
         if self.get_json(&format!("group/{}", seg(DEFAULT_GROUP)), &[])?.is_none() {
             self.call("POST", "group", &[], Some(&json!({"name": DEFAULT_GROUP})))?;
