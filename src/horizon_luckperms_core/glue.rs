@@ -8,7 +8,7 @@ use crate::horizon_luckperms_core::runtime::{self, CommandSender, OnlinePlayer, 
 use crate::horizon_luckperms_core::storage::Storage;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 /// The LuckPerms folder of the Paper server, as the engine's working directory (the server folder) holds it.
 pub const ORIGINAL_DIR: &str = "plugins/LuckPerms";
@@ -78,10 +78,113 @@ fn load(src: &Source) -> Result<Config, String> {
     }
 }
 
-/// Starts the service. The original `plugins/LuckPerms/config.yml` is used when it exists (read unchanged,
-/// nothing is written there). Otherwise `config/luckperms.toml` is read, and written with the defaults and an
-/// empty password when missing; the service then starts only once the password is filled in.
-pub fn start(config_dir: &Path, level_name: &str) {
+/// Seconds between two start attempts while the service is configured but not running.
+const RETRY_EVERY: Duration = Duration::from_secs(30);
+
+/// Where the boot stands: the service runs, waits for the first-time setup, or is configured but failed to start
+/// (database down, config unreadable). `Failed` is retried and refuses logins meanwhile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    Idle,
+    Running,
+    AwaitingSetup,
+    Failed,
+    Stopped,
+}
+
+struct Boot {
+    phase: Phase,
+    config_dir: PathBuf,
+    level: String,
+    last_attempt: Option<Instant>,
+    in_flight: bool,
+    last_error: String,
+}
+
+impl Boot {
+    const fn new() -> Boot {
+        Boot { phase: Phase::Idle, config_dir: PathBuf::new(), level: String::new(), last_attempt: None, in_flight: false, last_error: String::new() }
+    }
+
+    /// True once when a retry should run now (and marks it as running).
+    fn retry_due(&mut self, now: Instant) -> bool {
+        if self.phase != Phase::Failed || self.in_flight {
+            return false;
+        }
+        if self.last_attempt.is_some_and(|t| now.saturating_duration_since(t) < RETRY_EVERY) {
+            return false;
+        }
+        self.in_flight = true;
+        self.last_attempt = Some(now);
+        true
+    }
+
+    /// A configured service that is not running: logins are refused, nobody joins with the data missing.
+    fn refuses_logins(&self) -> bool {
+        self.phase == Phase::Failed
+    }
+
+    /// Records an attempt's result; true when the error text is new (worth a log line).
+    fn finish(&mut self, outcome: &Outcome) -> bool {
+        self.in_flight = false;
+        match outcome {
+            Outcome::Started => {
+                self.phase = if self.phase == Phase::Stopped { Phase::Stopped } else { Phase::Running };
+                self.last_error.clear();
+                false
+            }
+            Outcome::AwaitingSetup => {
+                self.phase = Phase::AwaitingSetup;
+                false
+            }
+            Outcome::Failed(e) => {
+                if self.phase != Phase::Stopped {
+                    self.phase = Phase::Failed;
+                }
+                let new = self.last_error != *e;
+                self.last_error = e.clone();
+                new
+            }
+        }
+    }
+}
+
+fn boot() -> &'static Mutex<Boot> {
+    static B: Mutex<Boot> = Mutex::new(Boot::new());
+    &B
+}
+
+fn boot_lock() -> std::sync::MutexGuard<'static, Boot> {
+    boot().lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Outcome {
+    Started,
+    /// The first-time TOML still has no database password: nothing is wrong, the admin has not set it up yet.
+    AwaitingSetup,
+    Failed(String),
+}
+
+/// Reads the config and opens the storage, without starting anything: what a (re)start needs.
+fn build(src: &Source, first: bool) -> Result<(Config, Box<dyn Storage>), Outcome> {
+    let cfg = load(src).map_err(Outcome::Failed)?;
+    if first {
+        for n in &cfg.unsupported {
+            log(&format!("not supported, ignored: {n}"));
+        }
+    }
+    crate::horizon_luckperms_core::translations::load(&std::env::var("LUCKPERMS_LOCALE").unwrap_or_else(|_| cfg.horizon.locale.clone()));
+    let sql = cfg.storage_methods().iter().any(|m| matches!(m.as_str(), "mariadb" | "mysql"));
+    let awaiting = matches!(src, Source::Toml { .. }) && sql && cfg.storage.password.is_empty();
+    match crate::horizon_luckperms_core::storage::factory::open(&cfg) {
+        Ok(s) => Ok((cfg, s)),
+        Err(_) if awaiting => Err(Outcome::AwaitingSetup),
+        Err(e) => Err(Outcome::Failed(format!("storage not opened: {e}"))),
+    }
+}
+
+fn attempt(config_dir: &Path, level_name: &str, first: bool) -> Outcome {
     crate::horizon_luckperms_core::command::backup::set_data_dir(config_dir);
     crate::horizon_luckperms_core::translations::set_dir(config_dir);
     let src = if Path::new(ORIGINAL_DIR).join(CONFIG_YML).exists() {
@@ -97,31 +200,76 @@ pub fn start(config_dir: &Path, level_name: &str) {
         }
         Source::Toml { path }
     };
-    let cfg = match load(&src) {
-        Ok(c) => c,
-        Err(e) => {
-            log(&format!("{e}; not started"));
-            return;
+    let (cfg, storage) = match build(&src, first) {
+        Ok(v) => v,
+        Err(Outcome::AwaitingSetup) => {
+            log("storage.password is empty (fill it in, or use method = \"memory\" for a lone test server); not started");
+            return Outcome::AwaitingSetup;
         }
-    };
-    for n in &cfg.unsupported {
-        log(&format!("not supported, ignored: {n}"));
-    }
-    crate::horizon_luckperms_core::translations::load(&std::env::var("LUCKPERMS_LOCALE").unwrap_or_else(|_| cfg.horizon.locale.clone()));
-    let storage: Box<dyn Storage> = match crate::horizon_luckperms_core::storage::factory::open(&cfg) {
-        Ok(s) => s,
-        Err(e) => {
-            log(&format!("storage not opened: {e}; not started"));
-            return;
-        }
+        Err(o) => return o,
     };
     *watch().lock().unwrap_or_else(|e| e.into_inner()) = Some(Watch { stamps: stamps(&src), source: src });
-    if let Err(e) = runtime::start(cfg, storage, level_name) {
-        log(&format!("not started: {e}"));
+    match runtime::start(cfg, storage, level_name) {
+        Ok(_) => Outcome::Started,
+        Err(e) => Outcome::Failed(e),
     }
 }
 
+fn run_attempt(config_dir: &Path, level_name: &str, first: bool) {
+    let outcome = std::panic::catch_unwind(|| attempt(config_dir, level_name, first)).unwrap_or_else(|_| Outcome::Failed("start panicked".into()));
+    let new_error = boot_lock().finish(&outcome);
+    if let Outcome::Failed(e) = &outcome {
+        if new_error {
+            log(&format!("{e}; not started, logins are refused until it starts (retry every {} s)", RETRY_EVERY.as_secs()));
+        }
+    }
+    if outcome == Outcome::Started {
+        log("started");
+        // A stop that came while this attempt ran must win.
+        if boot_lock().phase == Phase::Stopped {
+            runtime::stop();
+        }
+    }
+}
+
+/// Starts the service. The original `plugins/LuckPerms/config.yml` is used when it exists (read unchanged,
+/// nothing is written there). Otherwise `config/luckperms.toml` is read, and written with the defaults and an
+/// empty password when missing; the service then starts only once the password is filled in. A configured
+/// service that fails to start (database down) is retried from `retry_if_due` and refuses logins meanwhile.
+pub fn start(config_dir: &Path, level_name: &str) {
+    {
+        let mut b = boot_lock();
+        b.config_dir = config_dir.to_path_buf();
+        b.level = level_name.to_owned();
+        b.phase = Phase::Idle;
+        b.last_attempt = Some(Instant::now());
+    }
+    run_attempt(config_dir, level_name, true);
+}
+
+/// Every tick: when the service is configured but not running, starts a new attempt on a worker thread (never
+/// the blocking connect on the server thread), at most every 30 s.
+pub fn retry_if_due() {
+    let (dir, level) = {
+        let mut b = boot_lock();
+        if !b.retry_due(Instant::now()) {
+            return;
+        }
+        (b.config_dir.clone(), b.level.clone())
+    };
+    let spawned = std::thread::Builder::new().name("luckperms-start-retry".into()).spawn(move || run_attempt(&dir, &level, false));
+    if spawned.is_err() {
+        boot_lock().in_flight = false;
+    }
+}
+
+/// True while LuckPerms is configured but not running: `player_login` refuses the connection then.
+pub fn refuse_logins() -> bool {
+    boot_lock().refuses_logins() && runtime::get().is_none()
+}
+
 pub fn stop() {
+    boot_lock().phase = Phase::Stopped;
     runtime::stop();
 }
 
@@ -680,4 +828,87 @@ pub fn placeholder(payload: &str) -> Option<String> {
             }
         }
     })
+}
+
+#[cfg(test)]
+mod boot_tests {
+    use super::*;
+
+    fn toml(tag: &str, body: &str) -> Source {
+        let path = std::env::temp_dir().join(format!("horizon-luckperms-boot-{tag}-{}.toml", std::process::id()));
+        std::fs::write(&path, body).unwrap();
+        Source::Toml { path }
+    }
+
+    fn drop_file(src: &Source) {
+        if let Source::Toml { path } = src {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    #[test]
+    fn a_configured_service_that_cannot_open_its_storage_is_a_failure_not_a_setup() {
+        // The password is filled in, the storage method is unusable: configured, so it must be retried.
+        let src = toml("failed", "[storage]\nmethod = \"bogus\"\npassword = \"x\"\n");
+        let got = build(&src, false).err();
+        drop_file(&src);
+        assert!(matches!(got, Some(Outcome::Failed(_))), "{got:?}");
+    }
+
+    #[test]
+    fn an_unreadable_config_is_a_failure() {
+        let src = toml("broken", "this is [not toml");
+        let got = build(&src, false).err();
+        drop_file(&src);
+        assert!(matches!(got, Some(Outcome::Failed(_))), "{got:?}");
+    }
+
+    #[test]
+    fn the_first_time_file_with_an_empty_password_is_not_a_failure() {
+        let src = toml("setup", "[storage]\nmethod = \"mariadb\"\n");
+        let got = build(&src, false).err();
+        drop_file(&src);
+        assert_eq!(got, Some(Outcome::AwaitingSetup));
+    }
+
+    #[test]
+    fn memory_storage_opens() {
+        let src = toml("memory", "[storage]\nmethod = \"memory\"\n");
+        let got = build(&src, false).is_ok();
+        drop_file(&src);
+        assert!(got);
+    }
+
+    #[test]
+    fn a_failed_start_refuses_logins_and_is_retried_every_30_seconds() {
+        let mut b = Boot::new();
+        let t0 = Instant::now();
+        assert!(!b.refuses_logins(), "before any attempt nothing is refused");
+        assert!(!b.retry_due(t0), "nothing to retry before a failure");
+        assert!(b.finish(&Outcome::Failed("db down".into())), "a new error is logged");
+        assert!(b.refuses_logins());
+        b.last_attempt = Some(t0);
+        assert!(!b.retry_due(t0 + Duration::from_secs(10)), "too early");
+        assert!(b.retry_due(t0 + Duration::from_secs(31)));
+        assert!(!b.retry_due(t0 + Duration::from_secs(90)), "one attempt at a time");
+        assert!(!b.finish(&Outcome::Failed("db down".into())), "the same error is not logged again");
+        assert!(b.retry_due(t0 + Duration::from_secs(90)));
+        b.finish(&Outcome::Started);
+        assert!(!b.refuses_logins(), "running: logins pass");
+        assert!(!b.retry_due(t0 + Duration::from_secs(400)));
+    }
+
+    #[test]
+    fn setup_and_stop_never_refuse_or_retry() {
+        let mut b = Boot::new();
+        b.finish(&Outcome::AwaitingSetup);
+        assert!(!b.refuses_logins());
+        assert!(!b.retry_due(Instant::now() + Duration::from_secs(99)));
+        b.phase = Phase::Stopped;
+        b.finish(&Outcome::Failed("x".into()));
+        assert_eq!(b.phase, Phase::Stopped, "a late attempt does not undo the stop");
+        assert!(!b.retry_due(Instant::now() + Duration::from_secs(99)));
+        b.finish(&Outcome::Started);
+        assert_eq!(b.phase, Phase::Stopped);
+    }
 }
