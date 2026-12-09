@@ -760,6 +760,30 @@ mod op_order_tests {
     }
 
     #[test]
+    fn a_staff_group_holding_the_root_wildcard_grants_every_node_operators_lost() {
+        // Leo, 2026-12-09: the OP teams (groups admin, core, preadmin) hold `*`, so with the declared defaults now
+        // deciding before the op processor they still do everything. These are the nodes our mods declare
+        // "nobody" (plugin.yml `default: false`), the ones an operator without `*` no longer gets.
+        let lost = [
+            "coresmp.visible.unlimited", "coresmp.settingsbypass", "discordsrv.silentjoin", "discordsrv.silentquit",
+            "axiomadmin.bypass_region_checks", "axiomlimits.vip", "chunkyborder.bypass.move", "lss.map_ingestion",
+        ];
+        let staff = op_runtime(&[], &[("*", true)], true);
+        for node in lost {
+            assert_eq!(ask(&staff, node, DeclaredDefault::Nobody), Some(true), "{node} through the group's *");
+            assert_eq!(ask(&staff, node, DeclaredDefault::Level(4)), Some(true), "{node} at level 4");
+        }
+        // Without `*` the same operator gets none of them.
+        let plain = op_runtime(&[], &[], true);
+        for node in lost {
+            assert_eq!(ask(&plain, node, DeclaredDefault::Nobody), Some(false), "{node} without *");
+        }
+        // An explicit false on the user still beats the group's `*`, as in LuckPerms.
+        let denied = op_runtime(&[("coresmp.settingsbypass", false)], &[("*", true)], true);
+        assert_eq!(ask(&denied, "coresmp.settingsbypass", DeclaredDefault::Nobody), Some(false));
+    }
+
+    #[test]
     fn an_explicit_true_node_beats_a_nobody_default() {
         let direct = op_runtime(&[("mod.secret", true)], &[], true);
         assert_eq!(ask(&direct, "mod.secret", DeclaredDefault::Nobody), Some(true));
