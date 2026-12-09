@@ -381,7 +381,23 @@ pub enum DeclaredDefault {
 pub fn handler_answer_declared(player: u128, node: &str, online: bool, level: u8, declared: DeclaredDefault) -> Option<bool> {
     let rt = runtime::get()?;
     crate::horizon_luckperms_core::known::record(node);
+    let (decision, answer) = answer_declared(&rt, player, node, online, level, declared);
+    crate::horizon_luckperms_core::verbose::record(&rt, player, rt.online_player(player).map(|p| p.name), node, decision);
+    answer
+}
+
+/// [`handler_answer_declared`] against one runtime: LuckPerms' decision for the node, and the handler's answer.
+///
+/// LuckPerms on Bukkit (`BukkitCalculatorFactory`) runs direct, child, regex and wildcard, then (for a user, with
+/// `apply-bukkit-default-permissions`) `DefaultPermissionMapProcessor` and `PermissionMapProcessor`, and only then
+/// `OpProcessor`. A declared default is that plugin.yml `default:`, so it decides before the op processor: an
+/// operator's "true from op" does not count here, and the declared default answers instead.
+pub fn answer_declared(rt: &runtime::Runtime, player: u128, node: &str, online: bool, level: u8, declared: DeclaredDefault) -> (Option<bool>, Option<bool>) {
+    let apply_defaults = rt.config().apply_bukkit_default_permissions;
     let mut decision = rt.check(player, node).as_bool();
+    if apply_defaults && decision.is_some() && rt.check_processor(player, node) == "op" {
+        decision = None;
+    }
     let is_op = rt.is_op(level);
     // `apply-default-negated-permissions-before-wildcards`: a node whose declared default is false for this player
     // is not lifted by a wildcard or regex.
@@ -396,9 +412,8 @@ pub fn handler_answer_declared(player: u128, node: &str, online: bool, level: u8
     {
         decision = Some(false);
     }
-    let answer = declared_answer(decision, online, is_op, level, declared, rt.config().apply_bukkit_default_permissions);
-    crate::horizon_luckperms_core::verbose::record(&rt, player, rt.online_player(player).map(|p| p.name), node, decision);
-    answer
+    let answer = declared_answer(decision, online, is_op, level, declared, apply_defaults);
+    (decision, answer)
 }
 
 /// The pure part of [`handler_answer_declared`].
@@ -688,6 +703,94 @@ mod source_tests {
         let cfg = load(&Source::Toml { path: path.clone() }).unwrap();
         assert_eq!(cfg.server, "lab");
         let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[cfg(test)]
+mod op_order_tests {
+    //! LuckPerms on Bukkit (`BukkitCalculatorFactory`) asks its processors in this order: direct, child, regex,
+    //! wildcard, then (users, `apply-bukkit-default-permissions`) `DefaultPermissionMapProcessor` and
+    //! `PermissionMapProcessor` (plugin.yml `default:`), and only then `OpProcessor`. So a node a mod declared
+    //! `false` is false for an operator unless LuckPerms itself has a node for it.
+    use super::*;
+    use crate::horizon_luckperms_core::config::Config;
+    use crate::horizon_luckperms_core::context::ContextSet;
+    use crate::horizon_luckperms_core::model::{Group, Model, User, DEFAULT_GROUP};
+    use crate::horizon_luckperms_core::node::Node;
+    use crate::horizon_luckperms_core::runtime::{detached, OnlinePlayer, Runtime};
+
+    const OP: u128 = 0x0b;
+
+    /// An online operator of level 4; `own` are the user's nodes, `inherited` the default group's.
+    fn op_runtime(own: &[(&str, bool)], inherited: &[(&str, bool)], apply_defaults: bool) -> Runtime {
+        let mut cfg = Config::default();
+        cfg.storage.method = "memory".into();
+        cfg.messaging_service = "none".into();
+        cfg.apply_bukkit_default_permissions = apply_defaults;
+        let mut model = Model::default();
+        let mut g = Group::new(DEFAULT_GROUP);
+        for (k, v) in inherited {
+            g.data.set(Node::permanent(*k, *v, ContextSet::new()));
+        }
+        model.groups.insert(DEFAULT_GROUP.into(), g);
+        let mut u = User::new(OP);
+        u.give_default_if_needed();
+        for (k, v) in own {
+            u.data.set(Node::permanent(*k, *v, ContextSet::new()));
+        }
+        model.users.insert(OP, u);
+        model.touch();
+        let rt = detached(cfg, model);
+        rt.update_players(vec![OnlinePlayer { uuid: OP, name: "Opal".into(), op_level: 4, dimension: "minecraft:overworld".into(), game_mode: 0 }]);
+        rt
+    }
+
+    fn ask(rt: &Runtime, node: &str, declared: DeclaredDefault) -> Option<bool> {
+        answer_declared(rt, OP, node, true, 4, declared).1
+    }
+
+    #[test]
+    fn an_operator_without_a_node_gets_the_declared_default_not_the_op_processor() {
+        let rt = op_runtime(&[], &[], true);
+        assert!(rt.is_op(4));
+        assert_eq!(ask(&rt, "mod.secret", DeclaredDefault::Nobody), Some(false), "default false is false for ops");
+        assert_eq!(ask(&rt, "mod.staff", DeclaredDefault::Level(2)), Some(true));
+        assert_eq!(ask(&rt, "mod.owner", DeclaredDefault::Level(5)), Some(false), "op level 4 is below 5");
+        assert_eq!(ask(&rt, "mod.chat", DeclaredDefault::Everyone), Some(true));
+    }
+
+    #[test]
+    fn an_explicit_true_node_beats_a_nobody_default() {
+        let direct = op_runtime(&[("mod.secret", true)], &[], true);
+        assert_eq!(ask(&direct, "mod.secret", DeclaredDefault::Nobody), Some(true));
+        let inherited = op_runtime(&[], &[("mod.secret", true)], true);
+        assert_eq!(ask(&inherited, "mod.secret", DeclaredDefault::Nobody), Some(true));
+        let wildcard = op_runtime(&[("mod.*", true)], &[], true);
+        assert_eq!(ask(&wildcard, "mod.secret", DeclaredDefault::Nobody), Some(true));
+    }
+
+    #[test]
+    fn an_explicit_false_node_beats_everything() {
+        for d in [DeclaredDefault::Everyone, DeclaredDefault::Level(0), DeclaredDefault::Level(2), DeclaredDefault::Nobody] {
+            assert_eq!(ask(&op_runtime(&[("mod.node", false)], &[], true), "mod.node", d), Some(false));
+            assert_eq!(ask(&op_runtime(&[], &[("mod.node", false)], true), "mod.node", d), Some(false));
+            assert_eq!(ask(&op_runtime(&[("mod.*", false)], &[], true), "mod.node", d), Some(false));
+        }
+    }
+
+    #[test]
+    fn with_bukkit_defaults_off_the_op_processor_still_decides() {
+        // No default processors in the chain then: the operator passes, as in LuckPerms.
+        let rt = op_runtime(&[], &[], false);
+        assert_eq!(ask(&rt, "mod.secret", DeclaredDefault::Nobody), Some(true));
+    }
+
+    #[test]
+    fn a_node_no_mod_declared_keeps_the_op_processor() {
+        // The native check has no declared default: the operator is still true there.
+        let rt = op_runtime(&[], &[], true);
+        assert_eq!(rt.check(OP, "undeclared.node"), crate::horizon_luckperms_core::calc::Tristate::True);
+        assert_eq!(rt.check_processor(OP, "undeclared.node"), "op");
     }
 }
 
