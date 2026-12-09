@@ -305,6 +305,8 @@ impl Hooks for Mod {
         if !matches!(event.phase, ServerTickPhase::ServerTickStart { .. }) {
             return;
         }
+        // A service that failed to start is retried on a worker thread, at most every 30 s.
+        glue::retry_if_due();
         // Frames of the pluginmsg messenger leave through a player; with nobody online they wait.
         {
             let frames = crate::horizon_luckperms_core::messenger_wave2::take_outgoing();
@@ -419,6 +421,12 @@ impl Hooks for Mod {
     }
 
     fn player_login(&self, _: &mut dyn ServerHost, event: &mut PlayerLoginEvent<'_>) -> Flow {
+        // Configured but not running (database down at boot): nobody joins with the permission data missing.
+        if glue::refuse_logins() {
+            log::warn!("[LuckPerms] login of {} refused, the service is not running", event.name);
+            *event.reason = Some(Text::literal(crate::horizon_luckperms_core::runtime::PRE_LOGIN_REFUSAL));
+            return Flow::Cancel;
+        }
         // Like Paper's AsyncPlayerPreLoginEvent, a failed load refuses the connection: wait (bounded) for the
         // worker's answer. `horizon.login-wait-ms = 0` keeps the older grace window below.
         let wait = glue::login_wait_ms();
