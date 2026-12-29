@@ -622,8 +622,10 @@ impl Hooks for Mod {
             return Some(Err(PermissionError::WrongType));
         }
         // Answered from the core's cache, never from the database: the server thread does not wait.
+        // `online` is a flag now (the hook no longer carries the UUID: it is `event.uuid` when set).
         let level = event
             .online
+            .then_some(event.uuid)
             .and_then(|u| host.player(u))
             .and_then(|p| p.permission_level(&*host))
             .unwrap_or(0);
@@ -631,13 +633,14 @@ impl Hooks for Mod {
         let declared = match event.default {
             mod_api::NodeDefault::Level(l) => glue::DeclaredDefault::Level(l.level()),
             mod_api::NodeDefault::Value(mod_api::PermissionValue::Boolean(true)) => glue::DeclaredDefault::Everyone,
-            mod_api::NodeDefault::Nobody | mod_api::NodeDefault::Value(_) => glue::DeclaredDefault::Nobody,
+            // `NodeDefault` is non-exhaustive: a default this build does not know grants nobody.
+            _ => glue::DeclaredDefault::Nobody,
         };
         let answer =
-            glue::handler_answer_declared(event.uuid, &event.node.name, event.online.is_some(), level, declared);
+            glue::handler_answer_declared(event.uuid, &event.node.name, event.online, level, declared);
         Some(match answer {
             Some(b) => Ok(PermissionValue::Boolean(b)),
-            None if event.online.is_some() => Err(PermissionError::NotInitialized),
+            None if event.online => Err(PermissionError::NotInitialized),
             None => Err(PermissionError::UnknownPlayer),
         })
     }
